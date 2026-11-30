@@ -34,10 +34,12 @@ import kotlin.math.*
 class ScannerActivity : ComponentActivity() {
     private lateinit var preview: PreviewView
     private lateinit var status: TextView
+    private lateinit var feedbackBanner: TextView
     private lateinit var roomInput: EditText
     private lateinit var db: SQLiteDatabase
     private val executor = Executors.newSingleThreadExecutor()
-    private val netExecutor = Executors.newSingleThreadExecutor()
+    private val netExecutor = Executors.newFixedThreadPool(3)
+    private val pollExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val detector by lazy {
@@ -67,12 +69,69 @@ class ScannerActivity : ComponentActivity() {
     private val sentAnswers = mutableMapOf<Int, String>()
     private val sentTimestamps = mutableMapOf<Int, Long>()
     private var frameCounter = 0
+    @Volatile private var currentCorrectAnswer = ""
+    @Volatile private var currentQId = ""
+    @Volatile private var currentQCode = ""
+    @Volatile private var qPollSince = "15m"
 
     private val heartbeatTask = object : Runnable {
         override fun run() {
             if (roomCode.isNotEmpty() && !isDestroyed) {
                 sendRoomEvent(JSONObject().put("type", "heartbeat").put("device", "Android APK"))
                 mainHandler.postDelayed(this, 12000)
+            }
+        }
+    }
+
+    private val qPollTask = object : Runnable {
+        override fun run() {
+            val code = roomCode
+            if (code.isNotEmpty() && !isDestroyed) {
+                pollExecutor.execute {
+                    try {
+                        val url = URL("https://sinifkart-ai.vercel.app/api/sync?room=$code&since=$qPollSince")
+                        val conn = url.openConnection() as HttpURLConnection
+                        conn.connectTimeout = 4000
+                        conn.readTimeout = 4000
+                        if (conn.responseCode in 200..299) {
+                            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                            for (line in text.lines()) {
+                                val trimmed = line.trim()
+                                if (trimmed.isEmpty()) continue
+                                try {
+                                    val outer = JSONObject(trimmed)
+                                    val oid = outer.optString("id", "")
+                                    if (oid.isNotEmpty()) qPollSince = oid
+                                    if (outer.optString("event") != "message") continue
+                                    val msgStr = outer.optString("message", "")
+                                    if (msgStr.isEmpty()) continue
+                                    val msg = JSONObject(msgStr)
+                                    if (msg.optString("type") == "qinfo") {
+                                        val newCorrect = msg.optString("correct", "").uppercase()
+                                        val newQId = msg.optString("qId", "")
+                                        val newQCode = msg.optString("qCode", "")
+                                        if (newCorrect.isNotEmpty()) {
+                                            val changed = newQId.isNotEmpty() && newQId != currentQId
+                                            currentCorrectAnswer = newCorrect
+                                            currentQId = newQId
+                                            currentQCode = newQCode
+                                            if (changed) {
+                                                sentAnswers.clear()
+                                                sentTimestamps.clear()
+                                                runOnUiThread {
+                                                    feedbackBanner.setBackgroundColor(Color.parseColor("#1E293B"))
+                                                    feedbackBanner.text = "Yeni Soru Hazır ($newQCode) — Kartları Okutun"
+                                                }
+                                            }
+                                        }
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                        }
+                        conn.disconnect()
+                    } catch (_: Exception) {}
+                }
+                mainHandler.postDelayed(this, 1500)
             }
         }
     }
@@ -124,8 +183,11 @@ class ScannerActivity : ComponentActivity() {
             status.text = "Web odasına bağlandı ($code)! Kartları kameraya tutun."
         }
         sendRoomEvent(JSONObject().put("type", "hello").put("device", "Android APK"))
+        qPollSince = "15m"
         mainHandler.removeCallbacks(heartbeatTask)
         mainHandler.postDelayed(heartbeatTask, 12000)
+        mainHandler.removeCallbacks(qPollTask)
+        mainHandler.post(qPollTask)
     }
 
     override fun onCreate(state: Bundle?) {
@@ -221,6 +283,17 @@ class ScannerActivity : ComponentActivity() {
         }
         root.addView(status)
 
+        feedbackBanner = TextView(this).apply {
+            text = "Kart bekleniyor... (Doğru / Yanlış burada görünür)"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        root.addView(feedbackBanner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(6)
+        })
+
         preview = PreviewView(this)
         root.addView(preview, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
@@ -304,11 +377,11 @@ class ScannerActivity : ComponentActivity() {
                         val seen = readFrame(frame, cards, options)
                         val ms = (System.nanoTime() - t0) / 1_000_000L
                         var lastConfirmed = ""
+                        var lastFeedbackText = ""
+                        var lastFeedbackColor = 0
                         previous = seen.mapValues { (id, a) ->
                             val old = previous[id]
                             val streak = if (old?.first == a) old.second + 1 else 1
-                            val isNew = !sentAnswers.containsKey(id)
-                            // 1 frame instant confirm for first read; 2 frames for answer change
                             val nowMs = System.currentTimeMillis()
                             if (streak >= 2) {
                                 db.execSQL("INSERT OR REPLACE INTO votes VALUES(?,?,?)", arrayOf(key, id, a))
@@ -319,7 +392,22 @@ class ScannerActivity : ComponentActivity() {
                                     if (roomCode.isNotEmpty()) {
                                         sendRoomEvent(JSONObject().put("type", "scan").put("cardId", id).put("answer", a))
                                     }
-                                    lastConfirmed = "✓ Kart #$id -> $a (${ms}ms)"
+                                    val corr = currentCorrectAnswer
+                                    if (corr.isNotEmpty()) {
+                                        if (a == corr) {
+                                            lastConfirmed = "✓ DOĞRU · Kart #$id -> $a (${ms}ms)"
+                                            lastFeedbackText = "✓ DOĞRU   ·   Kart #$id ($a)"
+                                            lastFeedbackColor = Color.parseColor("#16A34A")
+                                        } else {
+                                            lastConfirmed = "✗ YANLIŞ · Kart #$id -> $a (Doğru: $corr)"
+                                            lastFeedbackText = "✗ YANLIŞ   ·   Kart #$id ($a  →  Doğru: $corr)"
+                                            lastFeedbackColor = Color.parseColor("#DC2626")
+                                        }
+                                    } else {
+                                        lastConfirmed = "✓ Kart #$id -> $a (${ms}ms)"
+                                        lastFeedbackText = "✓ OKUNDU   ·   Kart #$id ($a)"
+                                        lastFeedbackColor = Color.parseColor("#1D4ED8")
+                                    }
                                 }
                             }
                             Pair(a, streak)
@@ -330,6 +418,10 @@ class ScannerActivity : ComponentActivity() {
                                 "[5x5] $lastConfirmed | Toplam: ${sentAnswers.size} $roomTag"
                             } else {
                                 "[5x5] HD ${frame.width}x${frame.height} (${ms}ms) | Kare: ${seen.size} | Toplam: ${sentAnswers.size} $roomTag"
+                            }
+                            if (lastFeedbackText.isNotEmpty()) {
+                                feedbackBanner.text = lastFeedbackText
+                                feedbackBanner.setBackgroundColor(lastFeedbackColor)
                             }
                         }
                     } catch (_: Exception) {
@@ -388,10 +480,12 @@ class ScannerActivity : ComponentActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(heartbeatTask)
+        mainHandler.removeCallbacks(qPollTask)
         provider?.unbindAll()
         executor.execute { db.close() }
         executor.shutdown()
         netExecutor.shutdown()
+        pollExecutor.shutdown()
         super.onDestroy()
     }
 }
