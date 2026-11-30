@@ -50,8 +50,8 @@ class ScannerActivity : ComponentActivity() {
         params.set_adaptiveThreshConstant(7.0)
         params.set_polygonalApproxAccuracyRate(0.05)
         params.set_cornerRefinementMethod(Objdetect.CORNER_REFINE_SUBPIX)
-        params.set_errorCorrectionRate(0.25)
-        params.set_maxErroneousBitsInBorderRate(0.15)
+        params.set_errorCorrectionRate(0.6)
+        params.set_maxErroneousBitsInBorderRate(0.35)
         ArucoDetector(Objdetect.getPredefinedDictionary(Objdetect.DICT_5X5_100), params)
     }
     private val qrDetector by lazy { QRCodeDetector() }
@@ -65,6 +65,7 @@ class ScannerActivity : ComponentActivity() {
     private var boundCamera: Camera? = null
     private var torchOn = false
     private val sentAnswers = mutableMapOf<Int, String>()
+    private val sentTimestamps = mutableMapOf<Int, Long>()
     private var frameCounter = 0
 
     private val heartbeatTask = object : Runnable {
@@ -251,16 +252,30 @@ class ScannerActivity : ComponentActivity() {
         obj.put("room", code).put("ts", System.currentTimeMillis())
         val payload = obj.toString()
         netExecutor.execute {
+            var delivered = false
             try {
-                val conn = URL("https://ntfy.sh/sinifkart_room_$code").openConnection() as HttpURLConnection
+                val conn = URL("https://sinifkart-ai.vercel.app/api/sync?room=$code").openConnection() as HttpURLConnection
                 conn.requestMethod = "POST"
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 conn.connectTimeout = 5000
                 conn.readTimeout = 5000
                 conn.doOutput = true
                 conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-                conn.responseCode
+                delivered = conn.responseCode in 200..299
                 conn.disconnect()
             } catch (_: Exception) {}
+            if (!delivered) {
+                try {
+                    val conn = URL("https://ntfy.sh/sinifkart_room_$code").openConnection() as HttpURLConnection
+                    conn.requestMethod = "POST"
+                    conn.connectTimeout = 5000
+                    conn.readTimeout = 5000
+                    conn.doOutput = true
+                    conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                    conn.responseCode
+                    conn.disconnect()
+                } catch (_: Exception) {}
+            }
         }
     }
 
@@ -294,10 +309,13 @@ class ScannerActivity : ComponentActivity() {
                             val streak = if (old?.first == a) old.second + 1 else 1
                             val isNew = !sentAnswers.containsKey(id)
                             // 1 frame instant confirm for first read; 2 frames for answer change
-                            if (streak == 2) {
+                            val nowMs = System.currentTimeMillis()
+                            if (streak >= 2) {
                                 db.execSQL("INSERT OR REPLACE INTO votes VALUES(?,?,?)", arrayOf(key, id, a))
-                                if (sentAnswers[id] != a) {
+                                val lastTs = sentTimestamps[id] ?: 0L
+                                if (sentAnswers[id] != a || nowMs - lastTs >= 2500L) {
                                     sentAnswers[id] = a
+                                    sentTimestamps[id] = nowMs
                                     if (roomCode.isNotEmpty()) {
                                         sendRoomEvent(JSONObject().put("type", "scan").put("cardId", id).put("answer", a))
                                     }
@@ -309,9 +327,9 @@ class ScannerActivity : ComponentActivity() {
                         runOnUiThread {
                             val roomTag = if (roomCode.isNotEmpty()) "[$roomCode Bağlı]" else "[QR Koda Tutun]"
                             status.text = if (lastConfirmed.isNotEmpty()) {
-                                "$lastConfirmed | Toplam: ${sentAnswers.size} $roomTag"
+                                "[5x5] $lastConfirmed | Toplam: ${sentAnswers.size} $roomTag"
                             } else {
-                                "HD ${frame.width}x${frame.height} (${ms}ms) | Kare: ${seen.size} | Toplam: ${sentAnswers.size} $roomTag"
+                                "[5x5] HD ${frame.width}x${frame.height} (${ms}ms) | Kare: ${seen.size} | Toplam: ${sentAnswers.size} $roomTag"
                             }
                         }
                     } catch (_: Exception) {
