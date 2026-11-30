@@ -1249,7 +1249,7 @@ tr:last-child td { border-bottom: none; }
         </div>
         <div class="alert alert-info" style="font-size:0.82rem;">
           <strong>Android APK Tarayıcı Köprüsü (KVKK):</strong> Yalnızca 32 haneli oturum anahtarı ve anonim kart numaraları (1–100) aktarılır.
-          <a href="https://github.com/abaturhoca/SinifKart-AI/releases/download/v41-preview-11/app-debug.apk" target="_blank" rel="noopener" style="color:var(--primary);font-weight:700;margin-left:6px;">Android APK İndir (v41 · 5x5 Karışmayan)</a>
+          <a href="https://github.com/abaturhoca/SinifKart-AI/releases/download/v41-preview-13/app-debug.apk" target="_blank" rel="noopener" style="color:var(--primary);font-weight:700;margin-left:6px;">Android APK İndir (v41 · 5x5 Karışmayan)</a>
         </div>
         <div class="session-group">
           <button type="button" class="btn btn-secondary btn-sm" id="btn-export-android-session">Android Oturum JSON İndir</button>
@@ -2750,7 +2750,7 @@ function stepQuestion(delta) {
   if (!list.length) return;
   state.activeQuestionIdx = (state.activeQuestionIdx + delta + list.length) % list.length;
   state.revealAnswer = false;
-  persist(); renderLive(); startQuestionTimer(true);
+  persist(); renderLive(); startQuestionTimer(true); broadcastQuestionInfo(true);
   if (document.getElementById('smartboard-overlay').classList.contains('open')) renderSmartboard();
 }
 document.getElementById('btn-prev-q').addEventListener('click', () => stepQuestion(-1));
@@ -3585,7 +3585,10 @@ function handleIncomingSyncMessage(raw) {
       const wasOffline = (Date.now() - phoneLastSeen) >= 35000;
       phoneLastSeen = Date.now();
       updatePhoneBadge(true, `Telefon Bağlı (${msg.device || 'Mobil'})`);
-      if (wasOffline) toast('Telefon tarayıcısı canlı oturuma bağlandı!');
+      if (wasOffline || msg.type === 'hello') {
+        broadcastQuestionInfo();
+        if (wasOffline) toast('Telefon tarayıcısı canlı oturuma bağlandı!');
+      }
     } else if (msg.type === 'scan' && msg.cardId && msg.answer) {
       phoneLastSeen = Date.now();
       updatePhoneBadge(true, 'Telefon Bağlı (Tarama)');
@@ -3602,15 +3605,37 @@ function processNtfyEvent(outer) {
   if (outer.id) { seenSyncIds.add(outer.id); pollSince = outer.id; }
   handleIncomingSyncMessage(outer.message);
 }
+let lastBroadcastQKey = '';
+function broadcastQuestionInfo(force = false) {
+  if (phoneSyncMode !== 'host') return;
+  const q = getActiveQuestion();
+  if (!q) return;
+  const corr = LETTERS[q.correctIndex] || '';
+  const key = `${pairRoomCode}|${q.id}|${corr}`;
+  if (!force && key === lastBroadcastQKey) return;
+  lastBroadcastQKey = key;
+  sendPhoneEvent({ type: 'qinfo', qId: q.id, qCode: q.code, correct: corr });
+}
+
 let hostPollTimer = null;
+let hostPollingActive = false;
 function startHostListener() {
   phoneSyncMode = 'host';
-  if (phoneEventSource) { try { phoneEventSource.close(); } catch (_) {} }
-  if (hostPollTimer) { clearInterval(hostPollTimer); hostPollTimer = null; }
+  hostPollingActive = false;
+  if (phoneEventSource) { try { phoneEventSource.close(); } catch (_) {} phoneEventSource = null; }
+  if (hostPollTimer) { clearTimeout(hostPollTimer); hostPollTimer = null; }
   updatePairUI();
-  // MEB-proof 1.5-second same-origin /api/sync polling (proxies ntfy.sh through sinifkart-ai.vercel.app!)
-  const pollOnce = async () => {
-    if (phoneSyncMode !== 'host') return;
+  // 1) Try direct real-time SSE (~150ms instant push when ntfy.sh is reachable)
+  try {
+    phoneEventSource = new EventSource(`https://ntfy.sh/sinifkart_room_${encodeURIComponent(pairRoomCode)}/sse`);
+    phoneEventSource.onmessage = e => {
+      try { processNtfyEvent(JSON.parse(e.data)); } catch (_) {}
+    };
+  } catch (_) {}
+  // 2) MEB-proof ultra-fast 350ms sequential /api/sync loop (zero pile-up, ~4x faster)
+  hostPollingActive = true;
+  const pollLoop = async () => {
+    if (!hostPollingActive || phoneSyncMode !== 'host') return;
     try {
       const r = await fetch(`${getSyncEndpoint()}?room=${encodeURIComponent(pairRoomCode)}&since=${encodeURIComponent(pollSince)}&_t=${Date.now()}`, { cache: 'no-store' });
       if (r.ok) {
@@ -3621,9 +3646,11 @@ function startHostListener() {
     if (phoneLastSeen > 0 && Date.now() - phoneLastSeen > 45000) {
       updatePhoneBadge(false, `Telefon Bağlantısı Kesildi (${pairRoomCode})`);
     }
+    if (hostPollingActive && phoneSyncMode === 'host') {
+      hostPollTimer = setTimeout(pollLoop, 350);
+    }
   };
-  pollOnce();
-  hostPollTimer = setInterval(pollOnce, 1500);
+  pollLoop();
 }
 
 function connectAsPhone(code) {
@@ -3914,6 +3941,7 @@ function startActivity() {
   persist();
   renderLive();
   startQuestionTimer(true);
+  broadcastQuestionInfo(true);
   const openFS = document.getElementById('hub-open-fullscreen');
   if (openFS && openFS.checked) {
     openSmartboard();
